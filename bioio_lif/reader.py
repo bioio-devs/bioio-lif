@@ -5,7 +5,6 @@ import datetime
 import logging
 import xml.etree.ElementTree as ET
 from copy import copy
-from dataclasses import dataclass
 from typing import Any, Dict, Hashable, List, Optional, Tuple, Union
 
 import dask.array as da
@@ -15,7 +14,7 @@ from bioio_base import constants, dimensions, exceptions, io, reader, transforms
 from bioio_base.standard_metadata import StandardMetadata
 from dask import delayed
 from fsspec.spec import AbstractFileSystem
-from liffile import LifFile, LifImageABC, LifTileScanInfo
+from liffile import LifFile, LifFlimImage, LifImageABC, LifTileScanInfo
 
 from .io import search_for_node
 
@@ -32,12 +31,6 @@ LIF_DIM_ID_TO_NAME = {
 }
 
 ###############################################################################
-
-
-@dataclass
-class WellPosition:
-    row: str
-    col: str
 
 
 class Reader(reader.Reader):
@@ -81,6 +74,7 @@ class Reader(reader.Reader):
     _metadata: Optional[Any] = None
     _physical_pixel_sizes: Optional[types.PhysicalPixelSizes] = None
     _scenes: Optional[Tuple[str, ...]] = None
+    _image_indices_cache: Optional[List[int]] = None
     _current_scene_index: int = 0
     _tilescan: Optional[LifTileScanInfo] = None
     # Do not provide default value because
@@ -142,12 +136,39 @@ class Reader(reader.Reader):
         self._is_supported_image(self._fs, self._path)
 
     @property
-    def scenes(self) -> Tuple[str, ...]:
-        if self._scenes is None:
+    def _image_indices(self) -> List[int]:
+        """The file indices of the images that are scenes."""
+        if self._image_indices_cache is None:
             with self._fs.open(self._path) as open_resource:
                 with LifFile(open_resource) as lif:
-                    self._scenes = tuple(image.path for image in lif.images)
+                    # Images derived from a raw FLIM image are read through it
+                    flim_prefixes = tuple(
+                        f"{image.path}/"
+                        for image in lif.images
+                        if isinstance(image, LifFlimImage)
+                    )
+                    self._image_indices_cache = [
+                        index
+                        for index, image in enumerate(lif.images)
+                        if not image.path.startswith(flim_prefixes)
+                    ]
+        return self._image_indices_cache
+
+    @property
+    def scenes(self) -> Tuple[str, ...]:
+        if self._scenes is None:
+            image_indices = self._image_indices
+            with self._fs.open(self._path) as open_resource:
+                with LifFile(open_resource) as lif:
+                    self._scenes = tuple(
+                        lif.images[index].path for index in image_indices
+                    )
         return self._scenes
+
+    @property
+    def _image_index(self) -> int:
+        """The index in the file of the current scene's image."""
+        return self._image_indices[self.current_scene_index]
 
     @staticmethod
     def _get_image_data(
@@ -193,6 +214,7 @@ class Reader(reader.Reader):
                     not in [
                         dimensions.DimensionNames.SpatialY,
                         dimensions.DimensionNames.SpatialX,
+                        dimensions.DimensionNames.Samples,
                     ]
                 }
                 frames = image.frames(**selection)
@@ -216,7 +238,7 @@ class Reader(reader.Reader):
                 )
 
     def _create_dask_array(
-        self, image: LifImageABC, selected_scene_dims: List[str]
+        self, image: LifImageABC, selected_scene_dims: List[str], scene_index: int
     ) -> xr.DataArray:
         """
         Creates a delayed dask array for the file.
@@ -227,6 +249,8 @@ class Reader(reader.Reader):
             The selected scene from an open LifFile.
         selected_scene_dims: List[str]
             The dimensions for the scene to create the dask array for
+        scene_index: int
+            The index of the image in the file.
 
         Returns
         -------
@@ -252,7 +276,7 @@ class Reader(reader.Reader):
         chunk_dim_order = []
         chunk_shape = []
         for dim, size in zip(selected_scene_dims, selected_scene_shape):
-            if dim in self.chunk_dims:
+            if dim in self.chunk_dims or dim == dimensions.DimensionNames.Samples:
                 chunk_dim_order.append(dim)
                 chunk_shape.append(size)
 
@@ -281,7 +305,7 @@ class Reader(reader.Reader):
                 delayed(Reader._get_image_data)(
                     fs=self._fs,
                     path=self._path,
-                    scene=self.current_scene_index,
+                    scene=scene_index,
                     retrieve_dims=blocked_dim_order,
                     retrieve_indices=retrieve_indices,
                 ),
@@ -340,7 +364,8 @@ class Reader(reader.Reader):
             scene_channel_list.append(name)
 
         # Attach channel names to coords
-        coords[dimensions.DimensionNames.Channel] = scene_channel_list
+        if len(scene_channel_list) == sizes[dimensions.DimensionNames.Channel]:
+            coords[dimensions.DimensionNames.Channel] = scene_channel_list
 
         # Physical scale per dimension: µm/px for spatial dimensions, s/frame for time
         scales: Dict[str, float] = {}
@@ -351,6 +376,8 @@ class Reader(reader.Reader):
                 continue
             scale = float(dim_desc.attrib["Length"]) / (n_elements - 1)
             if dim_desc.attrib.get("Unit") == "m":
+                if scale == 1:
+                    continue
                 scale *= 1e6
             scales[dim] = scale
 
@@ -372,6 +399,110 @@ class Reader(reader.Reader):
 
         return coords, px_sizes
 
+    def _read_flim(
+        self, lif: LifFile, image: LifFlimImage, delayed: bool
+    ) -> xr.DataArray:
+        """
+        Construct a FLIM image from its derived maps.
+
+        liffile cannot decode the raw FLIM histograms, so the data is the maps Leica
+        computed from them, as float32 channels grouped by the channel they describe.
+        """
+        # The maps are on the physical grid, unlike the unitless plot and mask images
+        dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST
+        maps = []
+        for child in image.child_images:
+            _, child_px_sizes = self._get_coords_and_physical_px_sizes(
+                image_xml=child.xml_element.find("Data/Image"),
+                sizes={dim: child.sizes.get(dim, 1) for dim in dims},
+            )
+            if child_px_sizes.X is not None:
+                maps.append(child)
+
+        parent = image.parent_image
+        if not maps or parent is None:
+            raise NotImplementedError(
+                "Raw FLIM histogram data cannot be read by liffile and "
+                "this image has no derived maps to read instead."
+            )
+
+        # The maps describe the parent's photon counting channels, in order
+        flim_channels = []
+        for description in parent.xml_element.findall(
+            "Data/Image/ImageDescription/Channels/ChannelDescription"
+        ):
+            properties = {
+                prop.findtext("Key"): prop.findtext("Value")
+                for prop in description.findall("ChannelProperty")
+            }
+            if properties.get("ChannelType") == "PhotonCounting":
+                dye = properties.get("DyeName")
+                flim_channels.append(
+                    dye.rsplit("/", 1)[-1] if dye else description.attrib["LUTName"]
+                )
+
+        channel_axis = dims.index(dimensions.DimensionNames.Channel)
+        z_axis = dims.index(dimensions.DimensionNames.SpatialZ)
+        image_index_by_path = {img.path: i for i, img in enumerate(lif.images)}
+        arrays: List[Any] = []
+        array: Any
+        for m in maps:
+            if delayed:
+                array = self._create_dask_array(m, dims, image_index_by_path[m.path])
+            else:
+                array = self._get_image_data(
+                    fs=self._fs,
+                    path=self._path,
+                    scene=image_index_by_path[m.path],
+                    retrieve_dims=dims,
+                    retrieve_indices=[None] * len(dims),
+                )
+            arrays.append(array.astype(np.float32))
+
+        if any(a.shape[channel_axis] != len(flim_channels) for a in arrays):
+            raise ValueError(
+                f"The FLIM maps do not match the {len(flim_channels)} photon "
+                "counting channels of the parent image."
+            )
+
+        # Leica allocates the maps for the planned stack, so an acquisition stopped
+        # early leaves empty planes past the ones the parent image holds
+        acquired_z = parent.sizes.get(dimensions.DimensionNames.SpatialZ, 1)
+        if arrays[0].shape[z_axis] > acquired_z:
+            log.warning(
+                "FLIM maps have %d z-planes but only %d were acquired; "
+                "dropping the empty planes.",
+                arrays[0].shape[z_axis],
+                acquired_z,
+            )
+            arrays = [a[:, :, :acquired_z] for a in arrays]
+
+        channel_arrays = [
+            a[:, c : c + 1] for c in range(len(flim_channels)) for a in arrays
+        ]
+        image_data: Any
+        if delayed:
+            image_data = da.concatenate(channel_arrays, axis=channel_axis)
+        else:
+            image_data = np.concatenate(channel_arrays, axis=channel_axis)
+
+        coords, self._physical_pixel_sizes = self._get_coords_and_physical_px_sizes(
+            image_xml=maps[0].xml_element.find("Data/Image"),
+            sizes=dict(zip(dims, arrays[0].shape)),
+        )
+        coords[dimensions.DimensionNames.Channel] = [
+            f"{channel} {m.path.rsplit('/', 1)[1]}"
+            for channel in flim_channels
+            for m in maps
+        ]
+
+        return xr.DataArray(
+            image_data,
+            dims=dims,
+            coords=coords,
+            attrs={constants.METADATA_UNPROCESSED: lif.xml_element},
+        )
+
     def _read_delayed(self) -> xr.DataArray:
         """
         Construct the delayed xarray DataArray object for the image.
@@ -389,20 +520,27 @@ class Reader(reader.Reader):
         """
         with self._fs.open(self._path) as open_resource:
             with LifFile(open_resource) as lif:
-                image = lif.images[self.current_scene_index]
+                image = lif.images[self._image_index]
                 self._tilescan = image.tilescan
+
+                if isinstance(image, LifFlimImage):
+                    return self._read_flim(lif, image, delayed=True)
 
                 # If there are tiles in the image use mosaic dims. liffile drops
                 # length-1 dimensions, so a single-tile scan is not a mosaic here
                 if dimensions.DimensionNames.MosaicTile in image.sizes:
                     dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST_WITH_MOSAIC_TILES
 
+                # RGB images store their colors as samples
+                elif dimensions.DimensionNames.Samples in image.sizes:
+                    dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST_WITH_SAMPLES
+
                 # Otherwise use standard dims
                 else:
                     dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST
 
                 # Get image data
-                image_data = self._create_dask_array(image, dims)
+                image_data = self._create_dask_array(image, dims, self._image_index)
 
                 # Create coordinate planes
                 coords, px_sizes = self._get_coords_and_physical_px_sizes(
@@ -437,13 +575,20 @@ class Reader(reader.Reader):
         """
         with self._fs.open(self._path) as open_resource:
             with LifFile(open_resource) as lif:
-                image = lif.images[self.current_scene_index]
+                image = lif.images[self._image_index]
                 self._tilescan = image.tilescan
+
+                if isinstance(image, LifFlimImage):
+                    return self._read_flim(lif, image, delayed=False)
 
                 # If there are tiles in the image use mosaic dims. liffile drops
                 # length-1 dimensions, so a single-tile scan is not a mosaic here
                 if dimensions.DimensionNames.MosaicTile in image.sizes:
                     dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST_WITH_MOSAIC_TILES
+
+                # RGB images store their colors as samples
+                elif dimensions.DimensionNames.Samples in image.sizes:
+                    dims = dimensions.DEFAULT_DIMENSION_ORDER_LIST_WITH_SAMPLES
 
                 # Otherwise use standard dims
                 else:
@@ -453,7 +598,7 @@ class Reader(reader.Reader):
                 image_data = self._get_image_data(
                     fs=self._fs,
                     path=self._path,
-                    scene=self.current_scene_index,
+                    scene=self._image_index,
                     retrieve_dims=dims,
                     retrieve_indices=[None] * len(dims),  # Get all planes
                 )
@@ -817,81 +962,65 @@ class Reader(reader.Reader):
         seconds_since_unix_epoch = seconds_since_filetime_epoch - 11644473600
         return datetime.datetime.utcfromtimestamp(seconds_since_unix_epoch)
 
+    def _element_at(self, path: str) -> ET.Element:
+        element = self.metadata.find("Element")
+        for name in path.split("/"):
+            element = next(
+                child
+                for child in element.findall("./Children/Element")
+                if child.attrib.get("Name") == name
+            )
+        return element
+
     @property
-    def _scene_to_well_map(self) -> Dict[int, WellPosition]:
-        if not hasattr(self, "__scene_to_well_map"):
-            scene_to_well_map = {}
-            index = 0
-            for row_elem in self.metadata.findall(".//Element"):
-                row_name = row_elem.attrib.get("Name")
-                if not row_name or not row_name.isalpha():
-                    continue
-                for col_elem in row_elem.findall("./Children/Element"):
-                    col_name = col_elem.attrib.get("Name")
-                    if col_name:
-                        scene_to_well_map[index] = WellPosition(
-                            row=row_name.upper(), col=col_name
-                        )
-                        index += 1
-            self.__scene_to_well_map = scene_to_well_map
-        return self.__scene_to_well_map
+    def _scene_element(self) -> ET.Element:
+        """The XML element at the current scene's path."""
+        return self._element_at(self.scenes[self.current_scene_index])
 
     @property
     def scene_root(self) -> ET.Element:
         """
-        Returns the XML node corresponding to the current scene.
+        Returns the XML node holding the current scene's own metadata.
 
-        Returns
-        -------
-        ET.Element
-            The XML element representing the scene node based on row and column.
-
-        Raises
-        ------
-        ValueError
-            If either the row or column value is missing.
+        For a FLIM scene this is the parent image, as the FLIM element carries no
+        timestamps or objective.
         """
-        if self.row is None or self.column is None:
-            raise ValueError(
-                "Row or column value is missing; cannot locate the scene node."
-            )
+        scene_path = self.scenes[self.current_scene_index]
+        if self._scene_element.find("Data/SingleMoleculeDetection") is None:
+            return self._scene_element
+        return self._element_at(scene_path.rsplit("/", 1)[0])
 
-        row_node = search_for_node(self.metadata, "Element", {"Name": self.row})
-        return search_for_node(row_node, "Element", {"Name": self.column})
+    @property
+    def _well(self) -> Optional[Tuple[str, str]]:
+        """The (row, column) from a plate scene path such as 'TileScan 1/B/2'."""
+        parts = self.scenes[self.current_scene_index].split("/")
+        if len(parts) >= 3 and parts[-2].isalpha() and len(parts[-2]) <= 2:
+            return parts[-2].upper(), parts[-1]
+        return None
 
     @property
     def column(self) -> Optional[str]:
         """
-        Extracts the well column index from the current scene name.
+        The well column, taken from the scene path.
 
         Returns
         -------
         Optional[str]
-            The column index as a string. Returns None if parsing fails.
+            The column. None if the scene is not in a plate.
         """
-        try:
-            pos = self._scene_to_well_map.get(self.current_scene_index)
-            return pos.col if pos else None
-        except Exception as exc:
-            log.warning("Failed to extract well column: %s", exc, exc_info=True)
-            return None
+        return self._well[1] if self._well else None
 
     @property
     def row(self) -> Optional[str]:
         """
-        Extracts the well row index from the current scene name.
+        The well row, taken from the scene path.
 
         Returns
         -------
         Optional[str]
-            The row index as a string. Returns None if parsing fails.
+            The row. None if the scene is not in a plate.
         """
-        try:
-            pos = self._scene_to_well_map.get(self.current_scene_index)
-            return pos.row if pos else None
-        except Exception as exc:
-            log.warning("Failed to extract well row: %s", exc, exc_info=True)
-            return None
+        return self._well[0] if self._well else None
 
     @property
     def binning(self) -> Optional[str]:
@@ -905,6 +1034,9 @@ class Reader(reader.Reader):
             Returns None if not found or unknown.
         """
         try:
+            flim_binning = self._scene_element.find(".//FlimData/Binning")
+            if flim_binning is not None and flim_binning.text:
+                return f"{flim_binning.text.strip()}x{flim_binning.text.strip()}"
             camera_format_node = search_for_node(self.scene_root, "CameraFormat")
             binning = camera_format_node.get("Binning")
             live_binning = camera_format_node.get("LiveBinning")
@@ -930,10 +1062,12 @@ class Reader(reader.Reader):
             The formatted objective (e.g., "10x/0.30"). Returns None if not found.
         """
         try:
-            camera_settings_node = search_for_node(
-                self.scene_root, "ATLCameraSettingDefinition"
-            )
-            objective_name = camera_settings_node.get("ObjectiveName")
+            settings_node = self.scene_root.find(".//ATLCameraSettingDefinition")
+            if settings_node is None:
+                settings_node = search_for_node(
+                    self.scene_root, "ATLConfocalSettingDefinition"
+                )
+            objective_name = settings_node.get("ObjectiveName")
             if objective_name is None:
                 raise ValueError("ObjectiveName attribute not found")
             return objective_name.strip()
@@ -975,6 +1109,9 @@ class Reader(reader.Reader):
             t = getattr(self.dims, "T", 1)
 
             images_per_timepoint = m * c * z
+            if self._scene_element is not self.scene_root:
+                # FLIM dims count the derived maps, not the parent's channels
+                images_per_timepoint = len(timestamps) // t
             expected_total_timestamps = images_per_timepoint * t
 
             if images_per_timepoint == 0:
@@ -1027,12 +1164,7 @@ class Reader(reader.Reader):
             Acquisition start time. Returns None if unavailable or malformed.
         """
         try:
-            # Search the current scene, not the whole file, so that each scene
-            # reports its own start time
-            with self._fs.open(self._path) as open_resource:
-                with LifFile(open_resource) as lif:
-                    scene_xml = lif.images[self.current_scene_index].xml_element
-            timestamp_list_node = search_for_node(scene_xml, "TimeStampList")
+            timestamp_list_node = search_for_node(self.scene_root, "TimeStampList")
             if timestamp_list_node is None:
                 raise ValueError("TimeStampList node not found in metadata.")
             if timestamp_list_node.text is None:
