@@ -41,6 +41,12 @@ img = BioImage("my_file.lif", reader=bioio_lif.Reader)
 img.data
 ```
 
+## Limitations
+
+- **FLIM:** Raw FLIM histograms cannot be decoded by `liffile`. For FLIM
+  images (FALCON and SP8), `bioio-lif` returns the maps Leica derived from them
+  (intensity, lifetime, phasor, etc.) as channels.
+
 ## Issues
 [_Click here to view all open issues in bioio-devs organization at once_](https://github.com/search?q=user%3Abioio-devs+is%3Aissue+is%3Aopen&type=issues&ref=advsearch) or check this repository's issue tab.
 

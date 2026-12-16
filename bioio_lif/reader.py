@@ -430,6 +430,7 @@ class Reader(reader.Reader):
 
         # The maps describe the parent's photon counting channels, in order
         flim_channels = []
+        all_channels = []
         for description in parent.xml_element.findall(
             "Data/Image/ImageDescription/Channels/ChannelDescription"
         ):
@@ -437,11 +438,15 @@ class Reader(reader.Reader):
                 prop.findtext("Key"): prop.findtext("Value")
                 for prop in description.findall("ChannelProperty")
             }
+            dye = properties.get("DyeName")
+            name = dye.rsplit("/", 1)[-1] if dye else description.attrib["LUTName"]
+            all_channels.append(name)
             if properties.get("ChannelType") == "PhotonCounting":
-                dye = properties.get("DyeName")
-                flim_channels.append(
-                    dye.rsplit("/", 1)[-1] if dye else description.attrib["LUTName"]
-                )
+                flim_channels.append(name)
+
+        # SP8 (old format) files do not mark photon counting channels
+        if not flim_channels:
+            flim_channels = all_channels
 
         channel_axis = dims.index(dimensions.DimensionNames.Channel)
         z_axis = dims.index(dimensions.DimensionNames.SpatialZ)
