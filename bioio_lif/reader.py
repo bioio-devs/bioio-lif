@@ -51,16 +51,12 @@ class Reader(reader.Reader):
     fs_kwargs: Dict[str, Any]
         Any specific keyword arguments to pass down to the fsspec created filesystem.
         Default: {}
-    is_x_flipped: bool, default = False
-        If True, the respective dimension will be
-        flipped along the other axis.
-    is_y_flipped: bool, default = False
-        If True, the respective dimension will be
-        flipped along the other axis.
-    is_x_and_y_swapped:bool, default = True
-        If `is_x_and_y_swapped` is True, the field_x and field_y given
-        from the tile scan info will be swapped such that field_x represents y
-        and field_y represents x.
+    is_x_flipped: Optional[bool], default = None
+        Overrides the `FlipX` flag of the file's tile scan info when set.
+    is_y_flipped: Optional[bool], default = None
+        Overrides the `FlipY` flag of the file's tile scan info when set.
+    is_x_and_y_swapped: Optional[bool], default = None
+        Overrides the `SwapXY` flag of the file's tile scan info when set.
     Notes
     -----
     To use this reader, install with: `pip install liffile>=2026.2.16`.
@@ -102,9 +98,9 @@ class Reader(reader.Reader):
         image: types.PathLike,
         chunk_dims: Union[str, List[str]] = dimensions.DEFAULT_CHUNK_DIMS,
         fs_kwargs: Dict[str, Any] = {},
-        is_x_flipped: bool = False,
-        is_y_flipped: bool = False,
-        is_x_and_y_swapped: bool = True,
+        is_x_flipped: Optional[bool] = None,
+        is_y_flipped: Optional[bool] = None,
+        is_x_and_y_swapped: Optional[bool] = None,
     ):
         # Expand details of provided image
         self._fs, self._path = io.pathlike_to_fs(
@@ -120,18 +116,8 @@ class Reader(reader.Reader):
         self.chunk_dims = chunk_dims
         self._scene_xml_cache = {}
 
-        # If either of these are True, the respective dimension will be
-        # flipped along the other axis.
-        # Ex. if `is_x_flipped = True` in a 4x4 tiled space, coordinate (2, 3)
-        # will be (1, 3)
-        # Ex. where both are true in a 4x4 tiled space, coordinate (1, 0)
-        # will be (2, 3)
         self.is_x_flipped = is_x_flipped
         self.is_y_flipped = is_y_flipped
-
-        # If `is_x_and_y_swapped` is True, the field_x and field_y given
-        # from the tile scan info will be swapped such that field_x represents y
-        # and field_y represents x.
         self.is_x_and_y_swapped = is_x_and_y_swapped
 
         # Enforce valid image
@@ -637,82 +623,89 @@ class Reader(reader.Reader):
 
         return self._tilescan.tiles
 
-    def _stitch_tiles(
-        self,
-        data: types.ArrayLike,
-        dims: str,
-        tiles: np.ndarray,
-    ) -> types.ArrayLike:
+    def _tile_origins(self) -> List[Tuple[int, int]]:
         """
-        This uses the tile scan info of the LIF file to index into the data array,
-        retrieve the tile, transform it, and then recreate the XY plane of the tiles
-        before eventually combining them back together into one array (representing
-        the stitched mosaic image).
+        The (top, left) pixel of each tile in the mosaic, in tile (M) order.
 
-        This stitching expects LIF files to have an extra pixel of overlap between tiles
-        and will shave off those pixels.
+        Tiles are placed by their stage positions, so overlaps are the ones recorded
+        in the file. The swap and flips come from the file's tile scan info: the
+        stage axes are swapped first, then the swapped axes are flipped.
+        """
+        tiles = self._tiles
+        px_sizes = self.physical_pixel_sizes
+        # Stage positions are in meters and pixel sizes in micrometers
+        x = np.rint((tiles["pos_x"] - tiles["pos_x"].min()) * 1e6 / px_sizes.X).astype(
+            int
+        )
+        y = np.rint((tiles["pos_y"] - tiles["pos_y"].min()) * 1e6 / px_sizes.Y).astype(
+            int
+        )
 
-        The X and Y coordinates may need to be flipped or swapped, this information is
-        stored in the LIF file.
+        tilescan = self._tilescan
+        assert tilescan is not None  # set when the tiles are read
+        is_swapped = (
+            tilescan.swap_xy
+            if self.is_x_and_y_swapped is None
+            else self.is_x_and_y_swapped
+        )
+        is_x_flipped = (
+            tilescan.flip_x if self.is_x_flipped is None else self.is_x_flipped
+        )
+        is_y_flipped = (
+            tilescan.flip_y if self.is_y_flipped is None else self.is_y_flipped
+        )
+        if is_swapped:
+            x, y = y, x
+        if is_x_flipped:
+            x = x.max() - x
+        if is_y_flipped:
+            y = y.max() - y
+
+        return list(zip(y.tolist(), x.tolist()))
+
+    def _stitch_tiles(self, data: types.ArrayLike, dims: str) -> types.ArrayLike:
+        """
+        Place each tile of the data array at its position in the mosaic.
+        Where tiles overlap, the later tile (higher M) wins.
 
         Returns
         -------
         mosaic image: types.ArrayLike
             The previously seperate tiles as one stitched image
         """
-        # Prefill a 2D list representing the XY plane
-        number_of_rows, number_of_columns = self._get_yx_tile_count()
-        xy_plane = np.zeros((number_of_rows, number_of_columns), dtype=object)
-
-        # Iterate over each tile using the relative field position
-        # (XY coordinate) given to retrieve each tile from
-        # the data array, transform it, and put back into a 2D (XY) array
-        for tile_index, tile_position in enumerate(tiles):
-            # Get tile by getting all data for specific M
-            tile = transforms.reshape_data(
+        tile_dims = dims.replace(dimensions.DimensionNames.MosaicTile, "")
+        tiles = [
+            transforms.reshape_data(
                 data,
                 given_dims=dims,
-                return_dims=dims.replace(dimensions.DimensionNames.MosaicTile, ""),
+                return_dims=tile_dims,
                 M=tile_index,
             )
+            for tile_index in range(len(self._tiles))
+        ]
 
-            column_index = int(tile_position["field_x"])
-            row_index = int(tile_position["field_y"])
-            if self.is_x_and_y_swapped:
-                column_index, row_index = row_index, column_index
+        origins = self._tile_origins()
+        tile_height, tile_width = tiles[0].shape[-2:]
+        shape = (
+            *tiles[0].shape[:-2],
+            max(top for top, _ in origins) + tile_height,
+            max(left for _, left in origins) + tile_width,
+        )
+        mosaic = (
+            da.zeros(shape, dtype=data.dtype)
+            if isinstance(data, da.Array)
+            else np.zeros(shape, dtype=data.dtype)
+        )
+        for tile, (top, left) in zip(tiles, origins):
+            mosaic[..., top : top + tile_height, left : left + tile_width] = tile
 
-            # LIF image stitching has a 1 pixel overlap;
-            # Drop the first pixel unless this is the last tile for that dimension
-            is_last_row = row_index + 1 >= number_of_rows
-            is_last_column = column_index + 1 >= number_of_columns
-            if not is_last_row:
-                tile = tile[:, :, :, 1:, :]
-
-            if not is_last_column:
-                tile = tile[:, :, :, :, 1:]
-
-            # LIF tiles are packed starting from bottom right so
-            # the origin (0, 0) needs to be the bottom right of the grid
-            # i.e. the end of the array hence the negative indexing
-            xy_plane[-(row_index + 1), -(column_index + 1)] = tile
-
-        # LIF files can have their X or Y coordinates flipped or even
-        # swapped, this information is stored in their metadata.
-        if self.is_x_flipped:
-            xy_plane = np.fliplr(xy_plane)
-        if self.is_y_flipped:
-            xy_plane = np.flipud(xy_plane)
-
-        # Concatenate plane into singular mosaic image
-        rows = [np.concatenate(row_as_tiles, axis=-1) for row_as_tiles in xy_plane]
-        return np.concatenate(rows, axis=-2)
+        return mosaic
 
     def _construct_mosaic_xarray(self, data: types.ArrayLike) -> xr.DataArray:
         # Stitch
         stitched = self._stitch_tiles(
             data=data,
             dims=self.dims.order,
-            tiles=self._tiles,
         )
 
         # Copy metadata
@@ -751,39 +744,6 @@ class Reader(reader.Reader):
             coords=coords,
             attrs=attrs,
         )
-
-    def _get_yx_tile_count(self) -> Tuple[int, int]:
-        """
-        Get the number of tiles along the Y and X axis respectively.
-
-        Ex. Y = 3, X = 4 would mean the YX plane looks something like:
-        - - - -
-        - - - -
-        - - - -
-        while Y = 3, X = 2 would be:
-        _ _
-        _ _
-        _ _
-
-        Returns
-        -------
-        Y dimension length: int
-            The number of tiles along the Y axis.
-        X dimension length: int
-            The number of tiles along the X axis.
-        """
-        tiles = self._tiles
-
-        # Determine the length of the x dimension (i.e. number of columns in XY plane)
-        x_dim_length = int(tiles["field_x"].max()) + 1
-
-        # The number of tiles == X * Y so Y = (X * Y) / X
-        y_dim_length = len(tiles) // x_dim_length
-
-        if self.is_x_and_y_swapped:
-            y_dim_length, x_dim_length = x_dim_length, y_dim_length
-
-        return y_dim_length, x_dim_length
 
     def _get_stitched_dask_mosaic(self) -> xr.DataArray:
         return self._construct_mosaic_xarray(self.dask_data)
@@ -858,27 +818,7 @@ class Reader(reader.Reader):
                 + "mosaic tile index (M) by using .get_mosaic_tile_position() instead."
             )
 
-        # LIFs are packed from bottom right to top left
-        # To counter: subtract 1 + M from list index to get from back of list
-        tile = self._tiles[-(mosaic_tile_index + 1)]
-        index_x = int(tile["field_x"])
-        index_y = int(tile["field_y"])
-        y_dim_length, x_dim_length = self._get_yx_tile_count()
-
-        if self.is_x_and_y_swapped:
-            index_x, index_y = index_y, index_x
-        if self.is_x_flipped:
-            index_x = x_dim_length - index_x
-        if self.is_y_flipped:
-            index_y = y_dim_length - index_y
-
-        # Formula: (Dim position * Tile dim length) - Dim position
-        # where the "- Dim position" is to account for shaving a pixel off
-        # of each tile to account for overlap
-        return (
-            (index_y * self.dims.Y) - index_y,
-            (index_x * self.dims.X) - index_x,
-        )
+        return self._tile_origins()[mosaic_tile_index]
 
     def get_mosaic_tile_positions(self, **kwargs: int) -> List[Tuple[int, int]]:
         """
@@ -917,31 +857,7 @@ class Reader(reader.Reader):
                 + "mosaic tile index (M) by using .get_mosaic_tile_position() instead."
             )
 
-        # LIFs are packed from bottom right to top left
-        # To counter: read the positions in reverse
-        adjusted_mosaic_positions: List[Tuple[int, int]] = []
-        y_dim_length, x_dim_length = self._get_yx_tile_count()
-        for tile in self._tiles[::-1]:
-            x = int(tile["field_x"])
-            y = int(tile["field_y"])
-            if self.is_x_and_y_swapped:
-                x, y = y, x
-            if self.is_x_flipped:
-                x = x_dim_length - x
-            if self.is_y_flipped:
-                y = y_dim_length - y
-
-            # Formula: (Dim position * Tile dim length) - Dim position
-            # where the "- Dim position" is to account for shaving a pixel off
-            # of each tile to account for overlap
-            adjusted_mosaic_positions.append(
-                (
-                    (y * self.dims.Y) - y,
-                    (x * self.dims.X) - x,
-                )
-            )
-
-        return adjusted_mosaic_positions
+        return self._tile_origins()
 
     @staticmethod
     def _convert_lif_timestamp(hex_timestamp: str) -> datetime.datetime:
