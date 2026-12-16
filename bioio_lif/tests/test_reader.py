@@ -494,3 +494,25 @@ def test_flim_channels_follow_parent_channel_order() -> None:
     intensity_means = data[::6].mean(axis=(1, 2, 3))
 
     assert list(intensity_means) == sorted(intensity_means)
+
+
+def test_tile_origins_follow_tile_scan_flags_and_overrides() -> None:
+    # tiled.lif is FlipX=1 FlipY=1 SwapXY=1 with a 511 px stage step
+    reader = Reader(LOCAL_RESOURCES_DIR / "tiled.lif")
+    reader.set_scene("TileScan_002")
+    positions = reader.get_mosaic_tile_positions()
+    assert positions[0] == (5110, 7154)
+    assert positions[1] == (5110, 6643)
+    assert positions[15] == (4599, 7154)
+
+    unflipped = Reader(
+        LOCAL_RESOURCES_DIR / "tiled.lif",
+        is_x_flipped=False,
+        is_y_flipped=False,
+        is_x_and_y_swapped=False,
+    )
+    unflipped.set_scene("TileScan_002")
+    positions = unflipped.get_mosaic_tile_positions()
+    assert positions[0] == (0, 0)
+    assert positions[1] == (511, 0)
+    assert positions[15] == (0, 511)
